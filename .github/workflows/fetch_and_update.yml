@@ -80,6 +80,9 @@ jobs:
           SKIPPED_ALL=$(echo "$RES" | jq -r 'if .skipped_all == null then "false" else .skipped_all end')
           NOTIFY_ON_SKIP_ALL=$(echo "$RES" | jq -r 'if .notify_on_skip_all == null then "true" else .notify_on_skip_all end')
           WARN_NO_NEW=$(echo "$RES" | jq -r '.warn_no_new_episode // false')
+          # Apple・Amazon が読む RSS に対象回が載っていない（false のときだけ警告）
+          RSS_MISSING=$(echo "$RES" | jq -r 'if .rss_check.in_feed == false then "true" else "false" end')
+          RSS_EP=$(echo "$RES" | jq -r '.debug.expectedEpisode // ""')
 
           # メール送信有無はここで先に確定させて GITHUB_OUTPUT に書き込む
           if [ "$SKIPPED_ALL" = "true" ] && [ "$NOTIFY_ON_SKIP_ALL" = "false" ]; then
@@ -177,6 +180,9 @@ jobs:
             TARGET_TITLE=$(echo "$RES" | jq -r '.target_title // "(title unknown)"')
             TARGET_URL=$(echo   "$RES" | jq -r '.target_url   // "(url unknown)"')
             SUBJECT="エピソードURL更新通知 — ${STATUS_TXT} / ${TARGET_TITLE}"
+            if [ "$RSS_MISSING" = "true" ]; then
+              SUBJECT="【要対応：RSS未掲載】${SUBJECT}"
+            fi
 
             # JST current timestamp for "実施日時：YYYY / mm / dd H:i"
             JST_NOW=$(TZ=Asia/Tokyo date '+%Y / %m / %d %H:%M')
@@ -217,6 +223,11 @@ jobs:
             )
 
             {
+              if [ "$RSS_MISSING" = "true" ]; then
+                echo "【要対応】RSS（Apple Podcasts・Amazon Music が読む配信データ）に Episode ${RSS_EP} が載っていません。"
+                echo "WordPress で Episode ${RSS_EP} の投稿を開き、シリーズ「media」にチェックが入っているか確認して、保存し直してください。"
+                echo
+              fi
               if [ "$WARN_NO_NEW" = "true" ]; then
                 echo "※※※新しいエピソードが公開されていない可能性があります※※※"
                 echo
@@ -232,6 +243,8 @@ jobs:
 
             echo "$RES" | jq -r \
               --arg warn "$WARN_NO_NEW" \
+              --arg rssmissing "$RSS_MISSING" \
+              --arg rssep "$RSS_EP" \
               --arg jst "$JST_NOW" \
               --arg title "$TARGET_TITLE" \
               --arg tgt "$TARGET_URL" \
@@ -284,7 +297,11 @@ jobs:
 
               (if $warn == "true" then
                 "<div style=\"color:#92400e;background:#fffbeb;padding:10px 12px;border:1px solid #fcd34d;border-radius:6px;margin-bottom:16px\">※※※新しいエピソードが公開されていない可能性があります※※※</div>"
-              else "" end) as $banner
+              else "" end) as $banner0
+              | (if $rssmissing == "true" then
+                "<div style=\"color:#991b1b;background:#fef2f2;padding:10px 12px;border:1px solid #fca5a5;border-radius:6px;margin-bottom:16px\"><strong>【要対応】RSS（Apple Podcasts・Amazon Music が読む配信データ）に Episode " + esc($rssep) + " が載っていません。</strong><br>WordPress で Episode " + esc($rssep) + " の投稿を開き、シリーズ「media」にチェックが入っているか確認して、保存し直してください。</div>"
+              else "" end) as $rssbanner
+              | ($rssbanner + $banner0) as $banner
               | "<!DOCTYPE html><html lang=\"ja\"><head><meta charset=\"UTF-8\"></head><body style=\"font-family:sans-serif;line-height:1.6;color:#111\">" +
                 $banner +
                 "<p>エピソードURL取り込みを実行しました。</p>" +

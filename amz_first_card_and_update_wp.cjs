@@ -28,6 +28,8 @@ const FIELD_KEY_YOUTUBE = 'field_680bf82a6b5c0';  // ACF field_key
 const ITUNES_LOOKUP_URL =
   'https://itunes.apple.com/lookup?id=1810690058&entity=podcastEpisode&country=jp';
 const ITUNES_SHOW_ID = '1810690058';
+// Apple Podcasts・Amazon Music が読む RSS
+const PODCAST_FEED_URL = 'https://hossy.org/feed/podcast/media/';
 const ITUNES_CHANNEL_URL = `https://podcasts.apple.com/jp/podcast/id${ITUNES_SHOW_ID}`;
 const META_KEY_ITUNES  = 'apple_podcast';         // ACF フィールド名 (meta_key)
 const FIELD_KEY_ITUNES = 'field_680bf86a6b5c2';   // ACF field_key
@@ -542,6 +544,36 @@ async function fetchItunesFromChannelPage() {
   }
 }
 
+// Apple Podcasts・Amazon Music が読む RSS に対象回が載っているかを確かめる。
+// 2026-11-27 は予約公開のあとも RSS に Ep83 が載らず、08:04 に投稿を保存し直すまで
+// Apple・Amazon に反映されなかった（media シリーズの付け忘れが疑われる）。
+async function checkPodcastFeed(expectedEpisode) {
+  try {
+    const res = await fetch(PODCAST_FEED_URL, {
+      headers: { 'Cache-Control': 'no-cache', Pragma: 'no-cache' },
+    });
+    if (!res.ok) {
+      return { in_feed: null, latest_in_feed: null, error: `http_${res.status}` };
+    }
+    const xml = await res.text();
+    const nums = [];
+    for (const m of xml.matchAll(/<item>[\s\S]*?<title>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/title>/g)) {
+      const n = episodeNumFromTitle(m[1]);
+      if (n != null) nums.push(n);
+    }
+    if (nums.length === 0) {
+      return { in_feed: null, latest_in_feed: null, error: 'no_items' };
+    }
+    return {
+      in_feed: nums.includes(expectedEpisode),
+      latest_in_feed: Math.max(...nums),
+      error: null,
+    };
+  } catch (e) {
+    return { in_feed: null, latest_in_feed: null, error: 'fetch_error' };
+  }
+}
+
 async function fetchItunesLatest(expectedEpisode) {
   const api = await fetchItunesFromApi();
   if (expectedEpisode != null && api.episodeNum === expectedEpisode) {
@@ -913,11 +945,23 @@ async function main() {
       spPlatform.skipped_reason = null;
     }
 
+    // Apple / Amazon が読む RSS に対象回が載っているか（どちらかがまだ取れていないときだけ確認）
+    const rssCheck =
+      (needAmazon || needItunes) && expectedEpisode != null
+        ? await checkPodcastFeed(expectedEpisode)
+        : null;
+    if (rssCheck) {
+      console.error(
+        `[RSS] 対象回=${expectedEpisode} 掲載=${rssCheck.in_feed} 最新=${rssCheck.latest_in_feed ?? rssCheck.error}`
+      );
+    }
+
     const resultJson = {
       matched_post_id: postId,
       target_title: targetTitle,
       target_url: targetUrl,
       warn_no_new_episode: warnNoNewEpisode,
+      rss_check: rssCheck,
       publish_date_gmt: publishDateGmt || null,
       publish_date_local: publishDateLocal || null,
       platforms: [amazonPlatform, ytPlatform, itPlatform, spPlatform],
