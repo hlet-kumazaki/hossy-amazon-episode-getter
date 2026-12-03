@@ -27,9 +27,29 @@ jobs:
           node-version: "20"
 
       - name: Install deps
-        run: |
-          npm ci || npm i
-          npx playwright install --with-deps
+        run: npm ci || npm i
+
+      # スクリプトが使うのは Chromium だけ。以前は Firefox・WebKit とその動画用ライブラリまで
+      # 毎回ダウンロードしており、2026-12-04 は Ubuntu のミラーが遅くて9分止まり、
+      # 次の便に押し出されて通知が出なかった。Chromium に絞り、本体は使い回す。
+      - name: Get Playwright version
+        id: pw
+        run: echo "version=$(node -p "require('playwright/package.json').version")" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Playwright Chromium
+        id: pwcache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ steps.pw.outputs.version }}-chromium
+
+      - name: Install Chromium (first time / new version)
+        if: steps.pwcache.outputs.cache-hit != 'true'
+        run: npx playwright install --with-deps chromium
+
+      - name: Install Chromium system libraries (cached browser)
+        if: steps.pwcache.outputs.cache-hit == 'true'
+        run: npx playwright install-deps chromium
 
       - name: Fetch URL & Update WP
         id: runit
