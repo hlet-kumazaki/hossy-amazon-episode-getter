@@ -337,7 +337,37 @@ async function fetchAndUpdatePlatform({
 // 各PF取得
 // ----------------------------------------------------------------------------
 
-async function fetchAmazonLatest(context) {
+// チャンネルページの中にあるエピソードへのリンクを、部品の種類や見た目に関係なく全部拾う。
+// （Shadow DOM の中も見る。ブラウザ内で実行する関数）
+function collectAmazonEpisodeLinks() {
+  const out = [];
+  const seen = new Set();
+  const visit = root => {
+    root.querySelectorAll('*').forEach(el => {
+      const href =
+        el.getAttribute('primary-href') || (el.tagName === 'A' ? el.getAttribute('href') : null);
+      if (href && href.includes('/episodes/') && !seen.has(href)) {
+        seen.add(href);
+        const text =
+          el.getAttribute('primary-text') ||
+          el.getAttribute('aria-label') ||
+          el.getAttribute('title') ||
+          el.textContent ||
+          '';
+        out.push({
+          href,
+          text: text.replace(/\s+/g, ' ').trim().slice(0, 300),
+          tag: el.tagName.toLowerCase(),
+        });
+      }
+      if (el.shadowRoot) visit(el.shadowRoot);
+    });
+  };
+  visit(document);
+  return out;
+}
+
+async function fetchAmazonLatest(context, expectedEpisode) {
   if (!AMAZON_CHANNEL_URL) {
     return { url: null, title: null, episodeNum: null, error: 'no_channel_url' };
   }
@@ -349,20 +379,26 @@ async function fetchAmazonLatest(context) {
       timeout: 90000,
     });
 
-    // 旧コードと同様に networkidle まで待機
-    await page.waitForLoadState('networkidle', { timeout: 60000 });
+    // 旧コードと同様に networkidle まで待機（来なくても先へ進む）
+    await page.waitForLoadState('networkidle', { timeout: 60000 }).catch(() => {});
 
     // 最終URLをデバッグ出力（リダイレクト有無の確認用）
     console.error('[AMZ] goto url =', AMAZON_CHANNEL_URL);
     console.error('[AMZ] final url =', page.url());
 
-    // 旧コード同様、エピソード要素の出現を明示的に待つ。
-    // 出てこなかったときは、Amazon 側が何を表示していたか後で確かめられるよう
-    // 画面とページの冒頭を残す（再試行は10分おきの外部 cron に任せる）。
-    const selector = 'music-episode-row-item';
-    try {
-      await page.waitForSelector(selector, { timeout: 60000 });
-    } catch (e) {
+    // エピソードへのリンクがページに現れるまで待つ。
+    // 以前は music-episode-row-item が「画面に見える」ことを待っていたが、2026-12-04 は
+    // Ep84 がページに出ていたのにこの待ちが60秒で切れて no_episode_item になった。
+    // 部品の種類・見えているかに頼らず、リンクがあればよいことにする。
+    let links = [];
+    const deadline = Date.now() + 60000;
+    while (Date.now() < deadline) {
+      links = await page.evaluate(collectAmazonEpisodeLinks).catch(() => []);
+      if (links.length) break;
+      await sleep(2000);
+    }
+
+    if (!links.length) {
       const bodyText = await page
         .evaluate(() => (document.body?.innerText || '').replace(/\s+/g, ' ').slice(0, 200))
         .catch(() => '');
@@ -373,52 +409,26 @@ async function fetchAmazonLatest(context) {
       return { url: null, title: null, episodeNum: null, error: 'no_episode_item' };
     }
 
-    const item = page.locator(selector).first();
-    if (!(await item.count())) {
-      return { url: null, title: null, episodeNum: null, error: 'no_episode_item' };
-    }
+    const { origin } = new URL(AMAZON_CHANNEL_URL);
+    const episodes = links.map(l => {
+      const url = l.href.startsWith('/') ? origin + l.href : l.href;
+      const title = (l.text || '').trim() || null;
+      return { url, title, episodeNum: episodeNumFromTitle(title) ?? episodeNumFromUrl(url), tag: l.tag };
+    });
 
-    let href = await item.getAttribute('primary-href');
-    if (!href) {
-      const link = item.locator('a[href*="/episodes/"]').first();
-      if (await link.count()) href = await link.getAttribute('href');
-    }
-    if (!href) {
-      return { url: null, title: null, episodeNum: null, error: 'no_href' };
-    }
-    if (href.startsWith('/')) {
-      const { origin } = new URL(AMAZON_CHANNEL_URL);
-      href = origin + href;
-    }
+    // 対象回があればそれ、なければ番号がいちばん大きい回（照合で弾かれる）
+    const target =
+      (expectedEpisode != null && episodes.find(e => e.episodeNum === expectedEpisode)) ||
+      episodes
+        .filter(e => e.episodeNum != null)
+        .sort((a, b) => b.episodeNum - a.episodeNum)[0] ||
+      episodes[0];
 
-    // タイトル推測
-    let title = null;
-    const attrTitle = await item.getAttribute('primary-text');
-    if (attrTitle && attrTitle.trim()) title = attrTitle.trim();
+    console.error(
+      `[AMZ] リンク${episodes.length}件 / 選んだ回=${target.episodeNum} (${target.tag}) 期待=${expectedEpisode}`
+    );
 
-    if (!title) {
-      const titleNode = item
-        .locator('[slot="title"], .title, [data-testid="title"]')
-        .first();
-      if (await titleNode.count()) {
-        const t = (await titleNode.innerText()).trim();
-        if (t) title = t;
-      }
-    }
-
-    if (!title) {
-      const raw = await item.evaluate(el => (el.textContent || '').trim());
-      if (raw) {
-        title = raw
-          .split('\n')
-          .map(s => s.trim())
-          .filter(Boolean)[0];
-      }
-    }
-
-    const episodeNum = episodeNumFromTitle(title) ?? episodeNumFromUrl(href);
-
-    return { url: href, title, episodeNum, error: null };
+    return { url: target.url, title: target.title, episodeNum: target.episodeNum, error: null };
   } finally {
     await page.close();
   }
@@ -726,7 +736,7 @@ async function main() {
         name: 'AMZ',
         need: needAmazon,
         existingUrl: existingAmazon,
-        fetchLatest: () => fetchAmazonLatest(context),
+        fetchLatest: () => fetchAmazonLatest(context, expectedEpisode),
         fieldKey: FIELD_KEY_AMAZON,
         metaKey: META_KEY_AMAZON,
         expectedEpisode,
