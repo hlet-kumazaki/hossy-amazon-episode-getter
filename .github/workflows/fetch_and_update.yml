@@ -370,6 +370,7 @@ jobs:
           path: |
             result.json
             amz_no_episode_item.png
+            apple_channel_page.png
           if-no-files-found: ignore
 
     concurrency:

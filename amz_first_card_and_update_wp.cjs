@@ -584,7 +584,24 @@ async function checkPodcastFeed(expectedEpisode) {
   }
 }
 
-async function fetchItunesLatest(expectedEpisode) {
+// Apple のチャンネルページに対象回が出ていなかったとき、その時点の画面を残す。
+// 先方への報告に「まだ載っていない状態」を添えられるように（2026-12-18 Ep86 で画面が無く困った）。
+async function saveItunesChannelScreenshot(context) {
+  if (!context) return;
+  const page = await context.newPage();
+  try {
+    await page.goto(ITUNES_CHANNEL_URL, { waitUntil: 'domcontentloaded', timeout: 60000 });
+    await page.waitForLoadState('networkidle', { timeout: 20000 }).catch(() => {});
+    await page.screenshot({ path: 'apple_channel_page.png', fullPage: false }).catch(() => {});
+    console.error('[APPLE] チャンネルページの画面を apple_channel_page.png に保存');
+  } catch (e) {
+    console.error('[APPLE] チャンネルページの画面を保存できませんでした:', e.message);
+  } finally {
+    await page.close().catch(() => {});
+  }
+}
+
+async function fetchItunesLatest(expectedEpisode, context) {
   const api = await fetchItunesFromApi();
   if (expectedEpisode != null && api.episodeNum === expectedEpisode) {
     return { ...api, source: 'api' };
@@ -597,6 +614,7 @@ async function fetchItunesLatest(expectedEpisode) {
   if (expectedEpisode != null && page.episodeNum === expectedEpisode) {
     return { ...page, source: 'channel_page' };
   }
+  await saveItunesChannelScreenshot(context);
   // どちらも対象回でなければ、API の結果をそのまま返す（API が失敗していればページの結果）
   if (api.url || !page.url) return { ...api, source: 'api' };
   return { ...page, source: 'channel_page' };
@@ -820,7 +838,7 @@ async function main() {
         name: 'APPLE',
         need: needItunes,
         existingUrl: existingItunes,
-        fetchLatest: () => fetchItunesLatest(expectedEpisode),
+        fetchLatest: () => fetchItunesLatest(expectedEpisode, context),
         fieldKey: FIELD_KEY_ITUNES,
         metaKey: META_KEY_ITUNES,
         expectedEpisode,
