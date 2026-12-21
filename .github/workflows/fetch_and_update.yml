@@ -82,6 +82,9 @@ jobs:
       - name: Prepare email content
         if: always()
         id: emailprep
+        env:
+          RUN_SOURCE: ${{ github.event.client_payload.source }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           set -euo pipefail
 
@@ -104,12 +107,41 @@ jobs:
           RSS_MISSING=$(echo "$RES" | jq -r 'if .rss_check.in_feed == false then "true" else "false" end')
           RSS_EP=$(echo "$RES" | jq -r '.debug.expectedEpisode // ""')
 
+          # ── 通知のルール（2026-12-21〜。ロリポップの cron で 6:00〜7:50 に10分おき＋8:00 に最終便）──
+          #   ・4つのプラットフォームが揃った便だけ「登録完了」を送る（この便で1つ以上登録し、残りは登録済み）
+          #   ・8:00 の最終便で揃っていなければ「未完了」を送る
+          #   ・RSS に対象回が載っていない警告は、6時の1回目の便だけ送る
+          #   ・それ以外の便は送らない
+          #   手動実行（workflow_dispatch）は確認用なので、これまでどおり毎回送る。
+          # 最終便は、ロリポップの repo-dispatch-final.sh が client_payload.source に入れる印で見分ける。
+          IS_FINAL=$([ "$RUN_SOURCE" = "lolipop-cron-final" ] && echo true || echo false)
+          IS_MANUAL=$([ "$EVENT_NAME" = "workflow_dispatch" ] && echo true || echo false)
+          JST_HM=$(TZ=Asia/Tokyo date '+%H%M')
+          HM=$((10#$JST_HM))
+          # 6:00 の便（GitHub の起動の遅れを見込んで 6:08 まで）
+          IS_FIRST_RUN=$([ "$HM" -ge 600 ] && [ "$HM" -lt 608 ] && echo true || echo false)
+          ALL_DONE=$(echo "$RES" | jq -r '
+            (.platforms // []) as $ps
+            | if ($ps | length) == 0 then "false"
+              else ([$ps[] | select(.updated == true or ((.skipped_reason // .reason // (.meta // {}).reason) == "already_has_value"))] | length) == ($ps | length)
+              end')
+          ANY_UPDATED=$(echo "$RES" | jq -r '[(.platforms // [])[] | select(.updated == true)] | length > 0')
+          COMPLETED_NOW=$([ "$ALL_DONE" = "true" ] && [ "$ANY_UPDATED" = "true" ] && echo true || echo false)
+          FINAL_INCOMPLETE=$([ "$IS_FINAL" = "true" ] && [ "$SKIPPED_ALL" != "true" ] && [ "$ALL_DONE" != "true" ] && echo true || echo false)
+          RSS_ALERT=$([ "$RSS_MISSING" = "true" ] && [ "$IS_FIRST_RUN" = "true" ] && echo true || echo false)
+          echo "通知判定: source=${RUN_SOURCE:-なし} 最終便=$IS_FINAL 手動=$IS_MANUAL 時刻=$JST_HM 揃った=$ALL_DONE この便で登録=$ANY_UPDATED RSS未掲載=$RSS_MISSING"
+
           # メール送信有無はここで先に確定させて GITHUB_OUTPUT に書き込む
           if [ "$SKIPPED_ALL" = "true" ] && [ "$NOTIFY_ON_SKIP_ALL" = "false" ]; then
             SHOULD_SEND_EMAIL="false"
-          else
+          elif [ "$IS_MANUAL" = "true" ]; then
             SHOULD_SEND_EMAIL="true"
+          elif [ "$COMPLETED_NOW" = "true" ] || [ "$FINAL_INCOMPLETE" = "true" ] || [ "$RSS_ALERT" = "true" ]; then
+            SHOULD_SEND_EMAIL="true"
+          else
+            SHOULD_SEND_EMAIL="false"
           fi
+          echo "通知判定: 送る=$SHOULD_SEND_EMAIL（揃った便=$COMPLETED_NOW 8時未完了=$FINAL_INCOMPLETE RSS警告=$RSS_ALERT）"
           echo "should_send_email=$SHOULD_SEND_EMAIL" >> "$GITHUB_OUTPUT"
 
           # 全てスキップされた場合の簡潔なメール本文
@@ -199,7 +231,24 @@ jobs:
 
             TARGET_TITLE=$(echo "$RES" | jq -r '.target_title // "(title unknown)"')
             TARGET_URL=$(echo   "$RES" | jq -r '.target_url   // "(url unknown)"')
+            # 新しいルールで送る通知は、件名と本文の冒頭でどれなのかが分かるようにする
+            LEAD=""
+            if [ "$FINAL_INCOMPLETE" = "true" ]; then
+              STATUS_TXT="8時時点で未完了"
+              MISSING_LABELS=$(echo "$RES" | jq -r '
+                {"amazon_music":"Amazon Music","youtube":"YouTube Music","itunes":"Apple Podcasts","spotify":"Spotify"} as $l
+                | [(.platforms // [])[]
+                   | select((.updated == true or ((.skipped_reason // .reason // (.meta // {}).reason) == "already_has_value")) | not)
+                   | ($l[.name] // .name)] | join("・")')
+              LEAD="【要対応】8時の最終便の時点で、${MISSING_LABELS} が登録できていません。各プラットフォームのチャンネルページを確認し、手動で登録してください。"
+            elif [ "$COMPLETED_NOW" = "true" ] && [ "$IS_MANUAL" != "true" ]; then
+              STATUS_TXT="全プラットフォーム登録完了"
+              LEAD="4つのプラットフォームすべての登録が完了しました。"
+            fi
             SUBJECT="エピソードURL更新通知 — ${STATUS_TXT} / ${TARGET_TITLE}"
+            if [ "$FINAL_INCOMPLETE" = "true" ]; then
+              SUBJECT="【要対応：未完了】${SUBJECT}"
+            fi
             if [ "$RSS_MISSING" = "true" ]; then
               SUBJECT="【要対応：RSS未掲載】${SUBJECT}"
             fi
@@ -252,6 +301,10 @@ jobs:
                 echo "※※※新しいエピソードが公開されていない可能性があります※※※"
                 echo
               fi
+              if [ -n "$LEAD" ]; then
+                echo "$LEAD"
+                echo
+              fi
               echo "エピソードURL取り込みを実行しました。"
               echo
               echo "実行日時：${JST_NOW}"
@@ -265,6 +318,8 @@ jobs:
               --arg warn "$WARN_NO_NEW" \
               --arg rssmissing "$RSS_MISSING" \
               --arg rssep "$RSS_EP" \
+              --arg lead "$LEAD" \
+              --arg leadalert "$FINAL_INCOMPLETE" \
               --arg jst "$JST_NOW" \
               --arg title "$TARGET_TITLE" \
               --arg tgt "$TARGET_URL" \
@@ -321,7 +376,13 @@ jobs:
               | (if $rssmissing == "true" then
                 "<div style=\"color:#991b1b;background:#fef2f2;padding:10px 12px;border:1px solid #fca5a5;border-radius:6px;margin-bottom:16px\"><strong>【要対応】RSS（Apple Podcasts・Amazon Music が読む配信データ）に Episode " + esc($rssep) + " が載っていません。</strong><br>WordPress で Episode " + esc($rssep) + " の投稿を開き、シリーズ「media」にチェックが入っているか確認して、保存し直してください。</div>"
               else "" end) as $rssbanner
-              | ($rssbanner + $banner0) as $banner
+              | (if ($lead | length) == 0 then ""
+                 elif $leadalert == "true" then
+                   "<div style=\"color:#991b1b;background:#fef2f2;padding:10px 12px;border:1px solid #fca5a5;border-radius:6px;margin-bottom:16px\"><strong>" + esc($lead) + "</strong></div>"
+                 else
+                   "<div style=\"color:#065f46;background:#ecfdf5;padding:10px 12px;border:1px solid #6ee7b7;border-radius:6px;margin-bottom:16px\"><strong>" + esc($lead) + "</strong></div>"
+                 end) as $leadbanner
+              | ($rssbanner + $leadbanner + $banner0) as $banner
               | "<!DOCTYPE html><html lang=\"ja\"><head><meta charset=\"UTF-8\"></head><body style=\"font-family:sans-serif;line-height:1.6;color:#111\">" +
                 $banner +
                 "<p>エピソードURL取り込みを実行しました。</p>" +
